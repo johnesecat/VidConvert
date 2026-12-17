@@ -1,0 +1,56 @@
+name: Update Video Catalog
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Video Catalog/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate catalog.json
+        run: |
+          python3 - << 'EOF'
+          import json, os
+
+          catalog_dir = "Video Catalog"
+          video_exts = (".mp4", ".webm", ".mov", ".m4v", ".ogv", ".ogg", ".mkv", ".avi")
+          items = []
+
+          if os.path.isdir(catalog_dir):
+              for fname in sorted(os.listdir(catalog_dir)):
+                  if fname.lower().endswith(video_exts):
+                      full_path = os.path.join(catalog_dir, fname)
+                      items.append({
+                          "name": os.path.splitext(fname)[0].replace("_", " ").replace("-", " "),
+                          "file": fname,
+                          "path": f"./{catalog_dir}/{fname}",
+                          "sizeBytes": os.path.getsize(full_path),
+                          "ext": os.path.splitext(fname)[1].lower().lstrip(".")
+                      })
+
+          with open("catalog.json", "w", encoding="utf-8") as f:
+              json.dump({"videos": items}, f, indent=2)
+          print(f"Indexed {len(items)} video(s).")
+          EOF
+
+      - name: Commit catalog.json if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add catalog.json
+          if git diff --cached --quiet; then
+            echo "No changes to catalog.json"
+          else
+            git commit -m "chore: auto-update catalog.json"
+            git push
+          fi
