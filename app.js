@@ -30,6 +30,9 @@ const STYLE_LABELS = {
 
 const OFF_COMPARE = { mode: 'off', split: 0.5 };
 const RESET_PARAMS = new Set(['cellSize', 'dither', 'threshold', 'colorMode', 'rampSet', 'customRamp', 'bold', 'clahe', 'edgeAlgo', 'kuwaharaRadius', 'palette', 'thermalPalette', 'bpEdgeAlgo']);
+// Live capture adapts the internal render resolution to fit inside the frame interval.
+const LIVE_MIN_SCALE = 0.25;
+const LIVE_FRAME_BUDGET = 0.75;
 
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
 
@@ -216,6 +219,7 @@ const state = {
   exporting: false,
   exportMode: '',
   exportIncludeCompare: false,
+  captureScale: 1,
   fps: 0,
   lastInfo: null,
   estimateText: '',
@@ -550,6 +554,18 @@ function getOutputSize() {
   return { w, h };
 }
 
+// Internal render size. During live capture this can be smaller than the output canvas,
+// while the exported file keeps the full output resolution (the styled frame is composed
+// onto the full-size canvas).
+function getRenderSize(W, H) {
+  const scale = state.captureScale || 1;
+  if (!(scale > 0) || scale >= 0.999) return { w: W, h: H };
+  return {
+    w: Math.max(2, Math.round(W * scale)),
+    h: Math.max(2, Math.round(H * scale)),
+  };
+}
+
 function updateCanvasDimensions() {
   if (!state.source.loaded) { layoutCanvas(); return; }
   const { w, h } = getOutputSize();
@@ -717,18 +733,21 @@ function renderCurrentFrame(compareOverride) {
   }
   const params = state.params;
   params.style = state.style;
+  const rSize = getRenderSize(W, H);
+  const rW = rSize.w;
+  const rH = rSize.h;
   let styled = null;
   let info = null;
   const isUnicode = UNICODE_STYLES.has(state.style);
   try {
     if (isUnicode) {
-      info = unicodeEngine.render({ video, outW: W, outH: H, params });
+      info = unicodeEngine.render({ video, outW: rW, outH: rH, params });
       styled = unicodeEngine.canvas;
     } else if (shaderEngine.available) {
-      info = shaderEngine.render({ video, outW: W, outH: H, params });
+      info = shaderEngine.render({ video, outW: rW, outH: rH, params });
       styled = shaderEngine.canvas;
     } else {
-      info = cpuEngine.render({ video, outW: W, outH: H, params });
+      info = cpuEngine.render({ video, outW: rW, outH: rH, params });
       styled = cpuEngine.canvas;
     }
   } catch (err) {
@@ -741,7 +760,7 @@ function renderCurrentFrame(compareOverride) {
       showBanner('Rendering failed: ' + (err && err.message ? err.message : String(err)), 'error', 8000);
     }
     resetAllTemporal();
-    info = cpuEngine.render({ video, outW: W, outH: H, params });
+    info = cpuEngine.render({ video, outW: rW, outH: rH, params });
     styled = cpuEngine.canvas;
   }
   let cmp;
@@ -851,6 +870,7 @@ function loadSource(url, name, isLocal, sizeBytes) {
   pendingLoad = { name, isLocal: !!isLocal, sizeBytes: sizeBytes || 0 };
   state.source = { loaded: false, name, w: 0, h: 0, duration: 0, isLocal: !!isLocal, sizeBytes: sizeBytes || 0 };
   lastOutputStyled = null;
+  state.captureScale = 1;
   try { video.pause(); } catch (err) { /* ignore */ }
   try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch (err) { /* ignore */ }
   video.removeAttribute('src');
@@ -987,7 +1007,7 @@ function seekToForExport(t) {
       requestAnimationFrame(() => requestAnimationFrame(finish));
     };
     const timer = setTimeout(finish, 1500);
-    if (Math.abs((video.currentTime || 0) - t) < 0.0008 && video.readyState >= 2) {
+    if (!video.seeking && Math.abs((video.currentTime || 0) - t) < 0.0008 && video.readyState >= 2) {
       requestAnimationFrame(() => requestAnimationFrame(finish));
       return;
     }
@@ -1566,7 +1586,9 @@ function updateHudLive() {
   } else {
     els.hudBackend.textContent = loaded ? 'WebGL2 (GPU multi-pass)' : 'WebGL2 ready';
   }
-  els.hudRes.textContent = loaded ? `${W}×${H} @ ${state.params.resolution}×` : '—';
+  const capScale = state.captureScale || 1;
+  const liveScaled = state.exporting && state.exportMode === 'live' && capScale < 0.999;
+  els.hudRes.textContent = loaded ? `${W}×${H} @ ${state.params.resolution}×` + (liveScaled ? ` · live ${Math.round(capScale * 100)}%` : '') : '—';
   let detail = state.lastInfo && loaded ? state.lastInfo.detail : (STYLE_LABELS[state.style] || state.style);
   if (loaded && state.lastInfo && state.lastInfo.fallback) detail += ` · ${state.lastInfo.fallback}`;
   els.hudDetail.textContent = loaded ? detail : '—';
@@ -1636,13 +1658,18 @@ function updateExportProgress(info) {
     title = 'Preparing export…';
     meta = 'Initialising recorder';
     eta = 'ETA —';
+  } else if (info.phase === 'mixing') {
+    title = 'Mixing original audio';
+    meta = `Audio pass ${fmtTime(info.currentTime)} / ${fmtTime(info.duration)}${info.bytes ? ' · ' + formatBytes(info.bytes) : ''}`;
+    eta = 'ETA ' + formatEta(info.etaMs);
   } else if (info.mode === 'offline') {
     title = 'Offline frame-step export';
     meta = `Frame ${info.frame}/${info.totalFrames} · ${fmtTime(info.currentTime)} / ${fmtTime(info.duration)}${info.bytes ? ' · ' + formatBytes(info.bytes) : ''}`;
     eta = 'ETA ' + formatEta(info.etaMs);
   } else {
     title = 'Live stream export';
-    meta = `Recording ${fmtTime(info.currentTime)} / ${fmtTime(info.duration)}${info.bytes ? ' · ' + formatBytes(info.bytes) : ''}`;
+    const resNote = state.captureScale < 0.999 ? ` · ${Math.round(state.captureScale * 100)}% internal res` : '';
+    meta = `Recording ${fmtTime(info.currentTime)} / ${fmtTime(info.duration)}${info.bytes ? ' · ' + formatBytes(info.bytes) : ''}${resNote}`;
     eta = 'ETA ' + formatEta(info.etaMs);
   }
   setProgressUI(pct, title, meta, eta);
@@ -1681,6 +1708,52 @@ function initExportControls() {
   els.eoCancel.addEventListener('click', cancel);
 }
 
+// Time one render at a temporary internal-resolution scale.
+function measureLiveRenderMs(scale, compareOverride) {
+  state.captureScale = scale;
+  const t0 = performance.now();
+  const info = renderCurrentFrame(compareOverride);
+  const ms = performance.now() - t0;
+  return info ? ms : 0;
+}
+
+// Pick the largest internal render scale that fits inside the frame interval, or
+// switch to offline frame-step export when even the minimum scale cannot keep up.
+function chooseLiveCapture(fps, compareOverride) {
+  const frameMs = 1000 / fps;
+  const budget = frameMs * LIVE_FRAME_BUDGET;
+  state.captureScale = 1;
+  let ms = exportEngine.getRenderSampleMs();
+  if (!(ms > 0)) ms = measureLiveRenderMs(1, compareOverride);
+  if (!(ms > 0)) {
+    state.captureScale = 1;
+    return { mode: 'live', scale: 1, ms };
+  }
+  if (ms <= budget) {
+    state.captureScale = 1;
+    return { mode: 'live', scale: 1, ms };
+  }
+  let scale = clamp(Math.sqrt((budget * 0.9) / ms), LIVE_MIN_SCALE, 1);
+  ms = measureLiveRenderMs(scale, compareOverride);
+  let tries = 0;
+  while (ms > budget && scale > LIVE_MIN_SCALE + 1e-6 && tries < 2) {
+    const next = clamp(scale * Math.sqrt((budget * 0.85) / ms), LIVE_MIN_SCALE, 1);
+    scale = clamp(Math.min(next, scale * 0.92), LIVE_MIN_SCALE, 1);
+    ms = measureLiveRenderMs(scale, compareOverride);
+    tries++;
+  }
+  if (ms > frameMs && scale > LIVE_MIN_SCALE + 1e-6) {
+    scale = LIVE_MIN_SCALE;
+    ms = measureLiveRenderMs(scale, compareOverride);
+  }
+  if (ms > frameMs) {
+    state.captureScale = 1;
+    return { mode: 'offline', scale: 1, ms };
+  }
+  state.captureScale = scale;
+  return { mode: 'live', scale, ms };
+}
+
 async function startExport() {
   if (state.exporting) return;
   if (!state.source.loaded) {
@@ -1697,7 +1770,7 @@ async function startExport() {
     showBanner('No supported MediaRecorder video format was found in this browser.', 'error', 9000);
     return;
   }
-  const mode = els.exportMode.value === 'offline' ? 'offline' : 'live';
+  const requestedMode = els.exportMode.value === 'offline' ? 'offline' : 'live';
   const fps = Math.min(60, Math.max(1, Math.round(state.params.targetFps) || 30));
   const bitrateMbps = parseFloat(els.exportBitrate.value) || 10;
   const includeAudio = els.exportAudio.checked;
@@ -1707,34 +1780,59 @@ async function startExport() {
     showBanner('This video has no usable duration for export.', 'error', 7000);
     return;
   }
+  const exportCompare = includeCompare
+    ? { mode: state.compare.mode, split: state.compare.split }
+    : OFF_COMPARE;
 
-  // --- Gesture-time audio unlock and live playback start (important for iOS Safari) ---
+  // --- Pick live capture quality, or switch slow styles to offline frame-step export. ---
+  let mode = requestedMode;
+  let autoOffline = false;
+  let liveScale = 1;
+  if (requestedMode === 'live') {
+    const pick = chooseLiveCapture(fps, exportCompare);
+    if (pick.mode === 'offline') {
+      mode = 'offline';
+      autoOffline = true;
+    } else {
+      liveScale = pick.scale;
+    }
+  }
+  state.captureScale = mode === 'live' ? liveScale : 1;
+
+  // --- Gesture-time audio unlock and playback start (important for iOS Safari) ---
   const resumePromise = audioRouter.resume();
-  let playPromise = null;
   if (includeAudio) {
     audioRouter.ensure();
-    if (mode === 'offline') {
+    audioRouter.setMonitor(false);
+  }
+  if (mode === 'offline') {
+    try { video.pause(); } catch (err) { /* ignore */ }
+    video.loop = state.loop;
+    if (includeAudio) {
       audioRouter.connectElement(audioEl);
-      audioRouter.setMonitor(false);
       try { audioEl.pause(); audioEl.currentTime = 0; audioEl.muted = false; audioEl.volume = 1; } catch (err) { /* ignore */ }
       try {
         const ap = audioEl.play();
         if (ap && typeof ap.catch === 'function') ap.catch(() => {});
       } catch (err) { /* ignore */ }
-    } else {
-      audioRouter.setMonitor(!state.muted);
     }
-  }
-  if (mode === 'live') {
+  } else {
+    try { audioEl.pause(); } catch (err) { /* ignore */ }
     video.loop = false;
     try { video.currentTime = 0; } catch (err) { /* ignore */ }
     video.muted = includeAudio ? false : state.muted;
+    if (includeAudio) audioRouter.setMonitor(!state.muted);
     try {
-      playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
-    } catch (err) { playPromise = null; }
-  } else {
-    try { video.pause(); } catch (err) { /* ignore */ }
+      const pp = video.play();
+      if (pp && typeof pp.catch === 'function') pp.catch(() => {});
+    } catch (err) { /* ignore */ }
+  }
+
+  if (autoOffline) {
+    els.exportMode.value = 'offline';
+    showBanner('This style is too slow for live capture. Switched to Offline Frame-Step Export so every frame can render.', 'warn', 10000);
+  } else if (mode === 'live' && liveScale < 0.999) {
+    showBanner(`Live export renders at ${Math.round(liveScale * 100)}% internal resolution to keep every frame moving. Use Offline export for full detail.`, 'info', 9000);
   }
 
   state.exporting = true;
@@ -1744,12 +1842,9 @@ async function startExport() {
   if (mode !== 'live') { try { video.pause(); } catch (err) { /* ignore */ } }
   setExportBusy(true);
   switchTab('export');
-  setProgressUI(0, 'Preparing export…', 'Initialising recorder', 'ETA —');
+  setProgressUI(0, 'Preparing export…', mode === 'offline' ? 'Preparing offline frames' : 'Preparing live capture', 'ETA —');
   updateEstimateAndInfo();
 
-  const exportCompare = includeCompare
-    ? { mode: state.compare.mode, split: state.compare.split }
-    : OFF_COMPARE;
   const opts = {
     mode,
     fps,
@@ -1759,21 +1854,48 @@ async function startExport() {
     onProgress: updateExportProgress,
   };
   if (mode === 'live') {
+    opts.prepareLive = async () => {
+      // Pause and seek to frame 0 before recording, then render that frame at the chosen
+      // internal resolution. Playback starts right after the recorder starts.
+      try { video.pause(); } catch (err) { /* ignore */ }
+      try { video.currentTime = 0; } catch (err) { /* ignore */ }
+      await seekToForExport(0);
+      // Make sure the seek really landed at frame 0 before recording starts.
+      if (video.seeking || Math.abs(video.currentTime || 0) > 0.002) {
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            video.removeEventListener('seeked', finish);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, 1500);
+          video.addEventListener('seeked', finish, { once: true });
+          if (!video.seeking) finish();
+        });
+      }
+      if (!state.source.loaded) throw new Error('The source video is no longer available.');
+      resetAllTemporal();
+      renderCurrentFrame(exportCompare);
+      updateTimeUI();
+    };
     opts.onLiveHoldFrame = holdOutputFrame;
     opts.onLiveStart = async () => {
-      // The gesture-time play() unlocked playback; the recorder rewinds the video, so replay now.
-      try { if (playPromise) await playPromise; } catch (err) { /* replayed below */ }
+      // The gesture-time play() unlocked the element; start playback from 0 together with recording.
       startLoop();
-      await new Promise((r) => setTimeout(r, 60));
-      if (video.paused && !video.ended) {
+      if (video.ended) { try { video.currentTime = 0; } catch (err) { /* ignore */ } }
+      if (video.paused) {
         try {
           const p = video.play();
           if (p && typeof p.then === 'function') await p;
         } catch (err) {
           throw new Error('The browser blocked video playback. Tap Start Export again.');
         }
-        startLoop();
       }
+      startLoop();
+      return performance.now();
     };
     opts.onLiveEnd = async () => {
       stopLoop();
@@ -1811,12 +1933,12 @@ async function startExport() {
     }
   } finally {
     stopLoop();
-    if (mode === 'live') { try { video.pause(); } catch (err) { /* ignore */ } }
-    else { try { video.pause(); } catch (err) { /* ignore */ } }
+    try { video.pause(); } catch (err) { /* ignore */ }
     video.muted = state.muted;
     video.loop = state.loop;
     audioRouter.setMonitor(true);
     try { audioEl.pause(); audioEl.currentTime = 0; } catch (err) { /* ignore */ }
+    state.captureScale = 1;
     state.exporting = false;
     state.exportMode = '';
     setExportBusy(false);
