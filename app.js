@@ -243,6 +243,7 @@ let catalogRenderedCount = 0;
 let catalogScrollScheduled = false;
 let catalogQuery = '';
 let pendingThumb = null;
+let lastOutputStyled = null;
 
 const thumbStore = new ThumbnailStore({
   onChange: (key, thumb) => applyThumb(key, thumb),
@@ -704,6 +705,7 @@ function composeOutput(styledCanvas, cmp, W, H) {
 function renderCurrentFrame(compareOverride) {
   const src = state.source;
   if (!src.loaded || video.readyState < 2) return null;
+  const renderStarted = performance.now();
   const { w: W, h: H } = getOutputSize();
   if (W < 2 || H < 2) return null;
   if (els.canvas.width !== W || els.canvas.height !== H) {
@@ -746,6 +748,7 @@ function renderCurrentFrame(compareOverride) {
   if (compareOverride) cmp = compareOverride;
   else if (state.exporting) cmp = state.exportMode === 'live' && state.exportIncludeCompare ? state.compare : OFF_COMPARE;
   else cmp = state.compare;
+  lastOutputStyled = styled;
   composeOutput(styled, cmp, W, H);
   state.lastInfo = info;
 
@@ -758,12 +761,31 @@ function renderCurrentFrame(compareOverride) {
     fpsWindowStart = now;
   }
   updateHudLive();
+  exportEngine.noteRenderSample(now - renderStarted);
   return info;
 }
 
 function renderOnce() {
   if (!state.source.loaded) return;
+  if (state.exporting && state.exportMode === 'live' && !exportEngine.canRenderLiveFrame()) return;
   if (!state.exporting || state.exportMode === 'live') renderCurrentFrame();
+}
+
+// Repaint the output from the last styled canvas without re-running the style engine.
+// Live export calls this at capture rate so slow styles still emit a full-length track.
+function holdOutputFrame() {
+  if (!state.source.loaded || !lastOutputStyled) return;
+  const W = els.canvas.width || state.outW;
+  const H = els.canvas.height || state.outH;
+  if (W < 2 || H < 2) return;
+  const cmp = state.exporting && state.exportMode === 'live' && state.exportIncludeCompare ? state.compare : OFF_COMPARE;
+  composeOutput(lastOutputStyled, cmp, W, H);
+}
+
+function renderLoopFrame() {
+  if (!state.source.loaded) return;
+  if (state.exporting && state.exportMode === 'live' && !exportEngine.canRenderLiveFrame()) return;
+  renderCurrentFrame();
 }
 
 // ---------------------------------------------------------------------------
@@ -776,7 +798,7 @@ function startLoop() {
     const cb = () => {
       rvfcHandle = 0;
       if (!loopActive) return;
-      renderCurrentFrame();
+      renderLoopFrame();
       // Keep the callback registered while the loop is active, even across a brief pause
       // (export rewinds the video); the next presented frame resumes rendering.
       if (loopActive) {
@@ -791,7 +813,7 @@ function startLoop() {
       if (!loopActive) return;
       if (video.currentTime !== lastFrameTime || video.seeking) {
         lastFrameTime = video.currentTime;
-        renderCurrentFrame();
+        renderLoopFrame();
       }
       if (!video.paused && !video.ended) {
         rafHandle = requestAnimationFrame(tick);
@@ -828,6 +850,7 @@ function loadSource(url, name, isLocal, sizeBytes) {
   if (isLocal && url.startsWith('blob:')) video.dataset.objUrl = url;
   pendingLoad = { name, isLocal: !!isLocal, sizeBytes: sizeBytes || 0 };
   state.source = { loaded: false, name, w: 0, h: 0, duration: 0, isLocal: !!isLocal, sizeBytes: sizeBytes || 0 };
+  lastOutputStyled = null;
   try { video.pause(); } catch (err) { /* ignore */ }
   try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch (err) { /* ignore */ }
   video.removeAttribute('src');
@@ -1003,7 +1026,12 @@ function initVideoEvents() {
     }
   });
   video.addEventListener('seeked', () => {
-    if (state.exporting && state.exportMode === 'offline') return;
+    if (state.exporting) {
+      // Offline export seeks on purpose; live export handles its own catch-up seeks
+      // and throttled rendering inside the export clock.
+      if (state.exportMode === 'live') updateTimeUI();
+      return;
+    }
     if (!state.source.loaded) return;
     resetAllTemporal();
     renderOnce();
@@ -1731,6 +1759,7 @@ async function startExport() {
     onProgress: updateExportProgress,
   };
   if (mode === 'live') {
+    opts.onLiveHoldFrame = holdOutputFrame;
     opts.onLiveStart = async () => {
       // The gesture-time play() unlocked playback; the recorder rewinds the video, so replay now.
       try { if (playPromise) await playPromise; } catch (err) { /* replayed below */ }

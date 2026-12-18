@@ -5,10 +5,21 @@ on:
     branches: [main]
     paths:
       - 'Video Catalog/**'
+      - 'scripts/build_catalog.py'
+      - '.github/workflows/update-catalog.yml'
   workflow_dispatch:
+    inputs:
+      force_thumbnails:
+        description: 'Regenerate every cover image'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: update-video-catalog
+  cancel-in-progress: false
 
 jobs:
   build-catalog:
@@ -17,40 +28,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate catalog.json
+      - name: Install ffmpeg
         run: |
-          python3 - << 'EOF'
-          import json, os
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
 
-          catalog_dir = "Video Catalog"
-          video_exts = (".mp4", ".webm", ".mov", ".m4v", ".ogv", ".ogg", ".mkv", ".avi")
-          items = []
+      - name: Generate catalog.json and cover images
+        env:
+          FORCE_THUMBNAILS: ${{ inputs.force_thumbnails }}
+        run: python3 scripts/build_catalog.py
 
-          if os.path.isdir(catalog_dir):
-              for fname in sorted(os.listdir(catalog_dir)):
-                  if fname.lower().endswith(video_exts):
-                      full_path = os.path.join(catalog_dir, fname)
-                      items.append({
-                          "name": os.path.splitext(fname)[0].replace("_", " ").replace("-", " "),
-                          "file": fname,
-                          "path": f"./{catalog_dir}/{fname}",
-                          "sizeBytes": os.path.getsize(full_path),
-                          "ext": os.path.splitext(fname)[1].lower().lstrip(".")
-                      })
-
-          with open("catalog.json", "w", encoding="utf-8") as f:
-              json.dump({"videos": items}, f, indent=2)
-          print(f"Indexed {len(items)} video(s).")
-          EOF
-
-      - name: Commit catalog.json if changed
+      - name: Commit catalog and covers if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add catalog.json
+          git add catalog.json "Video Thumbnails"
           if git diff --cached --quiet; then
-            echo "No changes to catalog.json"
+            echo "No changes to catalog.json or Video Thumbnails"
           else
-            git commit -m "chore: auto-update catalog.json"
+            git commit -m "chore: auto-update catalog.json and cover images"
             git push
           fi

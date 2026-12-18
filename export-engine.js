@@ -116,6 +116,10 @@ export class ExportEngine {
     this._raf = 0;
     this._onVisibility = null;
     this._liveResolve = null;
+    this._liveMode = '';
+    this._liveDeadline = 0;
+    this._liveRenderMs = 0;
+    this._liveWarming = false;
   }
 
   probeCodecs() {
@@ -157,6 +161,23 @@ export class ExportEngine {
 
   canExport() {
     return typeof MediaRecorder !== 'undefined' && typeof this.canvas.captureStream === 'function';
+  }
+
+  // During a live export, do not start a render that would block the main thread
+  // past the wall-clock stop time (slow styles otherwise stretch the recording).
+  canRenderLiveFrame() {
+    if (!this.active || this._liveMode !== 'live') return true;
+    if (this._liveWarming) return false;
+    if (!this._liveDeadline) return true;
+    const remaining = this._liveDeadline - performance.now();
+    if (remaining <= 0) return false;
+    const estimate = this._liveRenderMs;
+    if (estimate > 0 && remaining < estimate * 1.02 + 10) return false;
+    return true;
+  }
+
+  noteRenderSample(ms) {
+    if (Number.isFinite(ms) && ms > 0) this._liveRenderMs = ms;
   }
 
   async acquireWakeLock() {
@@ -218,16 +239,15 @@ export class ExportEngine {
     let stream = null;
     let audioTrack = null;
     let liveStarted = false;
-    let liveEndedHandler = null;
     let recorderDone = null;
     let recorderError = null;
 
     const cleanup = async () => {
       this._liveResolve = null;
-      if (liveEndedHandler) {
-        try { this.video.removeEventListener('ended', liveEndedHandler); } catch (err) { /* ignore */ }
-        liveEndedHandler = null;
-      }
+      this._liveMode = '';
+      this._liveDeadline = 0;
+      this._liveRenderMs = 0;
+      this._liveWarming = false;
       if (this._raf) { cancelAnimationFrame(this._raf); this._raf = 0; }
       if (this._onVisibility) {
         document.removeEventListener('visibilitychange', this._onVisibility);
@@ -321,43 +341,105 @@ export class ExportEngine {
 
       // Flush compressed chunks every 1000 ms.
       recorder.start(1000);
+      const recStart = performance.now();
+      // Seed the video track with a frame right away so the recorded video timeline
+      // starts at 0 even if the first live render blocks the main thread for a while.
+      if (opts.mode === 'live' && typeof videoTrack.requestFrame === 'function') {
+        try { videoTrack.requestFrame(); } catch (err) { /* ignore */ }
+      }
 
       if (opts.mode === 'live') {
+        this._liveMode = 'live';
+        // Small tail pad compensates for encoder/muxer priming so the exported
+        // file length matches the source duration.
+        const tailPadMs = Number.isFinite(opts.liveTailPadMs) ? Math.max(0, opts.liveTailPadMs) : 30;
+        const targetMs = Math.max(50, duration * 1000 + tailPadMs);
+        this._liveDeadline = recStart + targetMs;
+        // Slow styles can block the main thread for a full frame interval. Warm up the
+        // canvas capture pipeline with held frames before the first slow render, so the
+        // recorder's video track starts at 0 and keeps the full source length.
+        if (this._liveRenderMs >= 200) {
+          this._liveWarming = true;
+          if (typeof opts.onLiveHoldFrame === 'function') {
+            try { opts.onLiveHoldFrame(); } catch (err) { /* ignore */ }
+          }
+          await new Promise((resolve) => {
+            let settled = false;
+            let timer = 0;
+            const finishWarm = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            try { recorder.addEventListener('start', finishWarm, { once: true }); } catch (err) { /* ignore */ }
+            timer = setTimeout(finishWarm, 700);
+            const warm = () => {
+              if (settled) return;
+              if (typeof opts.onLiveHoldFrame === 'function') {
+                try { opts.onLiveHoldFrame(); } catch (err) { /* ignore */ }
+              }
+              requestAnimationFrame(warm);
+            };
+            requestAnimationFrame(warm);
+          });
+          await new Promise((resolve) => requestAnimationFrame(() => {
+            if (typeof opts.onLiveHoldFrame === 'function') {
+              try { opts.onLiveHoldFrame(); } catch (err) { /* ignore */ }
+            }
+            resolve();
+          }));
+          this._liveWarming = false;
+        }
+        const holdEveryMs = Math.max(10, 1000 / fps);
         await opts.onLiveStart();
         liveStarted = true;
         await new Promise((resolve) => {
+          let settled = false;
+          let deadlineTimer = 0;
+          let lastHoldAt = -1e9;
           const finish = () => {
+            if (settled) return;
+            settled = true;
             if (this._liveResolve === finish) this._liveResolve = null;
-            if (liveEndedHandler) {
-              try { this.video.removeEventListener('ended', liveEndedHandler); } catch (err) { /* ignore */ }
-              liveEndedHandler = null;
-            }
+            if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = 0; }
             resolve();
           };
           this._liveResolve = finish;
-          // Finish even if rAF is throttled or paused (background tab): the media 'ended'
-          // event still fires when playback reaches the end.
-          liveEndedHandler = finish;
-          this.video.addEventListener('ended', liveEndedHandler);
+          // Wall-clock deadline guarantees the recording stops on time even when
+          // slow renders block animation frames or playback stalls.
+          deadlineTimer = setTimeout(finish, Math.max(0, targetMs + 80 - (performance.now() - recStart)));
           const tick = () => {
             if (this.cancelled) { finish(); return; }
-            const t = this.video.currentTime || 0;
-            const elapsed = performance.now() - startTime;
-            const progress = Math.min(1, t / duration);
-            const remaining = Math.max(0, duration - t);
+            const now = performance.now();
+            const elapsed = now - recStart;
+            const wallT = elapsed / 1000;
+            const cur = this.video.currentTime || 0;
+            // Slow renders can stall media playback on the main thread. Jump playback
+            // forward so source time stays in step with the real-time recording clock.
+            if (!this.video.ended && !this.video.seeking && wallT < duration && wallT - cur > 0.25) {
+              try { this.video.currentTime = Math.min(Math.max(0, duration - 0.03), wallT); } catch (err) { /* ignore */ }
+            }
+            // Repaint the output canvas at the capture frame rate so the video track
+            // keeps producing frames even while slow styles skip render passes.
+            if (typeof opts.onLiveHoldFrame === 'function' && now - lastHoldAt >= holdEveryMs) {
+              lastHoldAt = now;
+              try { opts.onLiveHoldFrame(); } catch (err) { /* ignore */ }
+            }
+            const shownT = Math.min(duration, Math.max(0, wallT));
             report({
               phase: 'recording',
               mode: 'live',
-              progress,
+              progress: Math.min(1, wallT / duration),
               elapsedMs: elapsed,
-              etaMs: remaining * 1000,
+              etaMs: Math.max(0, targetMs - elapsed),
               bytes: this.chunkBytes,
-              frame: Math.round(t * fps),
+              frame: Math.round(shownT * fps),
               totalFrames: Math.round(duration * fps),
-              currentTime: t,
+              currentTime: shownT,
               duration,
             });
-            if (this.video.ended || t >= duration - 0.02) { finish(); return; }
+            if (elapsed >= targetMs) { finish(); return; }
             this._raf = requestAnimationFrame(tick);
           };
           tick();
