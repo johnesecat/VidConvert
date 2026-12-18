@@ -157,7 +157,7 @@
           <div class="section-head">
             <div>
               <h2>Video Catalog</h2>
-              <p class="section-sub">Pick a clip to apply your style</p>
+              <p class="section-sub">Tap a clip to load it and apply your style</p>
             </div>
             <span id="catalog-status" class="count-pill">Loading…</span>
           </div>
@@ -166,6 +166,7 @@
             <input type="search" id="catalog-search" placeholder="Search videos" autocomplete="off" spellcheck="false" aria-label="Search the video catalog">
           </div>
           <div class="catalog-list" id="catalog-list" role="list"></div>
+          <p class="catalog-more" id="catalog-more" hidden></p>
           <p class="catalog-empty" id="catalog-empty" hidden></p>
         </div>
 
@@ -621,7 +622,6 @@
   <!-- Hidden media elements. The video is kept 2×2px (not display:none) so iOS Safari keeps decoding frames. -->
   <video id="source-video" class="source-video" playsinline webkit-playsinline muted preload="metadata" crossorigin="anonymous" aria-hidden="true" tabindex="-1"></video>
   <audio id="export-audio" class="export-audio" preload="auto" crossorigin="anonymous" aria-hidden="true"></audio>
-  <div id="thumb-pool" class="thumb-pool" aria-hidden="true"></div>
 
   <noscript>
     <div class="noscript">VidConvert needs JavaScript to render and export videos.</div>

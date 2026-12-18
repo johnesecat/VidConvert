@@ -103,7 +103,7 @@ const els = {
   catalogSearch: $('catalog-search'),
   catalogSearchWrap: $('catalog-search-wrap'),
   catalogEmpty: $('catalog-empty'),
-  thumbPool: $('thumb-pool'),
+  catalogMore: $('catalog-more'),
   compareMode: $('s-compareMode'),
   compareSplit: $('s-compareSplit'),
   vCompareSplit: $('v-compareSplit'),
@@ -234,13 +234,17 @@ let lastFrameTime = -1;
 let frameCount = 0;
 let fpsWindowStart = performance.now();
 let dragCompare = false;
+const CATALOG_CHUNK = 48;
+const CATALOG_LOAD_AHEAD = 360;
 let catalogRefs = [];
-let catalogObserver = null;
+let catalogMatches = [];
+let catalogHaystacks = [];
+let catalogRenderedCount = 0;
+let catalogScrollScheduled = false;
 let catalogQuery = '';
+let pendingThumb = null;
 
 const thumbStore = new ThumbnailStore({
-  poolEl: els.thumbPool,
-  concurrency: 2,
   onChange: (key, thumb) => applyThumb(key, thumb),
 });
 
@@ -849,6 +853,16 @@ function setPlaceholderIdle() {
   els.phUploadBtn.classList.remove('hidden');
 }
 
+function maybeCaptureThumb() {
+  const target = pendingThumb;
+  if (!target || state.exporting || !state.source.loaded) return;
+  if (activeCatalogIndex !== target.idx) return;
+  if (thumbStore.peek(target.key)) { pendingThumb = null; return; }
+  thumbStore.captureFromVideo(target.key, video, state.source.duration, {
+    isValid: () => pendingThumb === target && activeCatalogIndex === target.idx && state.source.loaded && !state.exporting,
+  });
+}
+
 function startPlaybackAfterLoad() {
   if (!state.source.loaded) return;
   if (els.canvas.width !== getOutputSize().w || els.canvas.height !== getOutputSize().h) {
@@ -863,6 +877,7 @@ function startPlaybackAfterLoad() {
       const p = video.play();
       if (p && typeof p.catch === 'function') p.catch(() => { updatePlayUI(); });
     } catch (err) { /* ignore */ }
+    maybeCaptureThumb();
   }
   updatePlayUI();
 }
@@ -913,6 +928,7 @@ function onVideoError() {
   const name = pendingLoad ? pendingLoad.name : state.source.name;
   pendingLoad = null;
   state.source.loaded = false;
+  if (pendingThumb && pendingThumb.idx === activeCatalogIndex) pendingThumb = null;
   stopLoop();
   const codes = {
     1: 'loading was aborted',
@@ -967,6 +983,7 @@ function initVideoEvents() {
   video.addEventListener('play', () => {
     state.playing = true;
     startLoop();
+    maybeCaptureThumb();
     updatePlayUI();
   });
   video.addEventListener('pause', () => {
@@ -991,6 +1008,7 @@ function initVideoEvents() {
     resetAllTemporal();
     renderOnce();
     updateTimeUI();
+    maybeCaptureThumb();
   });
   // Unlock the shared AudioContext on the first user gesture.
   const unlock = () => { audioRouter.resume(); };
@@ -1024,170 +1042,184 @@ function displayNameFor(item) {
   return String(item.file).replace(/\.[^.]+$/, '');
 }
 
-function applyThumb(key, thumb) {
-  for (const ref of catalogRefs) {
-    if (ref.key !== key) continue;
-    ref.requested = true;
-    if (thumb && thumb.src) {
-      ref.img.onload = () => {
-        ref.thumbEl.classList.remove('failed');
-        ref.thumbEl.classList.add('loaded');
-      };
-      ref.img.onerror = () => {
-        ref.thumbEl.classList.remove('loaded');
-        ref.thumbEl.classList.add('failed');
-      };
-      ref.img.src = thumb.src;
-      if (thumb.dur > 0) {
-        ref.durEl.textContent = fmtTime(thumb.dur);
-        ref.durEl.hidden = false;
-      }
-    } else {
-      ref.thumbEl.classList.remove('loaded');
-      ref.thumbEl.classList.add('failed');
-    }
-  }
-}
-
-function requestThumb(ref) {
-  if (ref.requested) return;
-  ref.requested = true;
-  const cached = thumbStore.peek(ref.key);
-  if (cached) { applyThumb(ref.key, cached); return; }
-  const direct = ref.item.thumb;
-  if (typeof direct === 'string' && isSafeRelativeAsset(direct) && !/sample\s*video/i.test(direct)) {
+function applyThumbToRef(ref, thumb) {
+  if (thumb && thumb.src) {
     ref.img.onload = () => {
       ref.thumbEl.classList.remove('failed');
       ref.thumbEl.classList.add('loaded');
     };
-    ref.img.onerror = () => applyThumb(ref.key, null);
-    ref.img.src = resolveCatalogUrl(direct);
-    return;
+    ref.img.onerror = () => {
+      ref.thumbEl.classList.remove('loaded');
+      ref.thumbEl.classList.add('failed');
+    };
+    ref.img.src = thumb.src;
+    if (thumb.dur > 0) {
+      ref.durEl.textContent = fmtTime(thumb.dur);
+      ref.durEl.hidden = false;
+    }
+  } else {
+    ref.thumbEl.classList.remove('loaded');
+    ref.thumbEl.classList.add('failed');
   }
-  thumbStore.request(ref.key, ref.url);
+}
+
+function applyThumb(key, thumb) {
+  for (const ref of catalogRefs) {
+    if (ref.key === key) applyThumbToRef(ref, thumb);
+  }
+}
+
+// Optional static cover image from catalog.json (item.thumb / item.thumbnail / item.poster).
+// Only image files are allowed here; video paths are rejected so videos never load until click.
+function directThumbUrl(item) {
+  const direct = item && (item.thumb || item.thumbnail || item.poster);
+  if (typeof direct !== 'string' || !direct) return '';
+  if (!isSafeRelativeAsset(direct)) return '';
+  if (/sample\s*video/i.test(direct)) return '';
+  if (!/\.(jpe?g|png|webp|avif|gif)(\?|#|$)/i.test(direct)) return '';
+  return resolveCatalogUrl(direct);
+}
+
+function applyDirectThumb(ref, url) {
+  ref.img.loading = 'lazy';
+  ref.img.onload = () => {
+    ref.thumbEl.classList.remove('failed');
+    ref.thumbEl.classList.add('loaded');
+  };
+  ref.img.onerror = () => {
+    ref.img.onerror = null;
+    ref.thumbEl.classList.remove('loaded');
+    ref.thumbEl.classList.add('failed');
+  };
+  ref.img.src = url;
+}
+
+function computeCatalogMatches() {
+  const q = catalogQuery.trim().toLowerCase();
+  if (!q) return catalogItems.map((_, i) => i);
+  const out = [];
+  for (let i = 0; i < catalogHaystacks.length; i++) {
+    if (catalogHaystacks[i].includes(q)) out.push(i);
+  }
+  return out;
+}
+
+function updateCatalogMore() {
+  if (!els.catalogMore) return;
+  const more = catalogRenderedCount < catalogMatches.length;
+  els.catalogMore.hidden = !more;
+  if (more) {
+    els.catalogMore.textContent = `Showing ${catalogRenderedCount} of ${catalogMatches.length} · scroll for more`;
+  }
 }
 
 function applyCatalogFilter() {
-  const q = catalogQuery.trim().toLowerCase();
-  let shown = 0;
-  for (const ref of catalogRefs) {
-    const match = !q || ref.btn.dataset.search.includes(q);
-    ref.btn.hidden = !match;
-    if (match) shown++;
-  }
+  catalogMatches = computeCatalogMatches();
   const total = catalogItems.length;
+  const shown = catalogMatches.length;
+  const q = catalogQuery.trim();
   if (q && total) els.catalogStatus.textContent = `${shown} of ${total}`;
   else els.catalogStatus.textContent = total ? `${total} videos` : 'No videos';
   if (total && shown === 0) {
-    els.catalogEmpty.textContent = `No videos match “${catalogQuery.trim()}”.`;
+    els.catalogEmpty.textContent = `No videos match “${q}”.`;
     els.catalogEmpty.hidden = false;
   } else {
     els.catalogEmpty.hidden = true;
   }
+  renderCatalogMatches();
 }
 
-function renderCatalog() {
-  if (catalogObserver) { catalogObserver.disconnect(); catalogObserver = null; }
+function buildCatalogRow(item, idx) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'catalog-item';
+  btn.dataset.index = String(idx);
+  btn.setAttribute('role', 'listitem');
+  btn.disabled = state.exporting;
+  if (idx === activeCatalogIndex && (state.source.loaded || !!pendingLoad)) btn.classList.add('active');
+
+  const thumbEl = document.createElement('span');
+  thumbEl.className = 'catalog-thumb';
+  const img = document.createElement('img');
+  img.className = 'thumb-img';
+  img.alt = '';
+  img.width = 256;
+  img.height = 144;
+  img.decoding = 'async';
+  img.loading = 'lazy';
+  const fb = document.createElement('span');
+  fb.className = 'thumb-fallback';
+  fb.setAttribute('aria-hidden', 'true');
+  fb.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22"><rect x="4.5" y="6" width="15" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 9.6l5 2.4-5 2.4z" fill="currentColor"/></svg>';
+  thumbEl.append(img, fb);
+
+  const info = document.createElement('span');
+  info.className = 'catalog-info';
+  const nameEl = document.createElement('span');
+  nameEl.className = 'catalog-name';
+  nameEl.textContent = displayNameFor(item);
+  const meta = document.createElement('span');
+  meta.className = 'catalog-meta';
+  const chip = document.createElement('span');
+  chip.className = 'ext-chip';
+  chip.textContent = String(item.ext || 'video').toUpperCase();
+  const size = document.createElement('span');
+  size.textContent = item.sizeBytes ? formatBytes(item.sizeBytes) : '';
+  const dur = document.createElement('span');
+  dur.hidden = true;
+  meta.append(chip, size, dur);
+  info.append(nameEl, meta);
+
+  const check = document.createElement('span');
+  check.className = 'catalog-check';
+  check.setAttribute('aria-hidden', 'true');
+  check.textContent = '✓';
+  btn.append(thumbEl, info, check);
+  btn.addEventListener('click', () => selectCatalog(idx));
+
+  const key = thumbnailKey(item);
+  const ref = { key, idx, item, btn, thumbEl, img, durEl: dur };
+  catalogRefs.push(ref);
+  const cached = thumbStore.peek(key);
+  if (cached) {
+    applyThumbToRef(ref, cached);
+  } else {
+    const direct = directThumbUrl(item);
+    if (direct) applyDirectThumb(ref, direct);
+  }
+  return btn;
+}
+
+function appendCatalogChunk() {
+  if (catalogRenderedCount >= catalogMatches.length) { updateCatalogMore(); return; }
+  const next = Math.min(catalogMatches.length, catalogRenderedCount + CATALOG_CHUNK);
+  const frag = document.createDocumentFragment();
+  for (let m = catalogRenderedCount; m < next; m++) {
+    const idx = catalogMatches[m];
+    frag.append(buildCatalogRow(catalogItems[idx], idx));
+  }
+  catalogRenderedCount = next;
+  els.catalogList.append(frag);
+  updateCatalogMore();
+}
+
+function renderCatalogMatches() {
   els.catalogList.innerHTML = '';
   catalogRefs = [];
-  if (!catalogItems.length) {
-    applyCatalogFilter();
+  catalogRenderedCount = 0;
+  if (!catalogMatches.length) {
+    updateCatalogMore();
     return;
   }
-  const frag = document.createDocumentFragment();
-  catalogItems.forEach((item, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'catalog-item';
-    btn.dataset.index = String(idx);
-    btn.setAttribute('role', 'listitem');
-    btn.dataset.search = `${displayNameFor(item)} ${item.file || ''}`.toLowerCase();
-
-    const thumbEl = document.createElement('span');
-    thumbEl.className = 'catalog-thumb';
-    const img = document.createElement('img');
-    img.className = 'thumb-img';
-    img.alt = '';
-    img.width = 256;
-    img.height = 144;
-    img.decoding = 'async';
-    const skel = document.createElement('span');
-    skel.className = 'thumb-skeleton';
-    skel.setAttribute('aria-hidden', 'true');
-    const fb = document.createElement('span');
-    fb.className = 'thumb-fallback';
-    fb.setAttribute('aria-hidden', 'true');
-    fb.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22"><rect x="4.5" y="6" width="15" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 9.6l5 2.4-5 2.4z" fill="currentColor"/></svg>';
-    thumbEl.append(img, skel, fb);
-
-    const info = document.createElement('span');
-    info.className = 'catalog-info';
-    const nameEl = document.createElement('span');
-    nameEl.className = 'catalog-name';
-    nameEl.textContent = displayNameFor(item);
-    const meta = document.createElement('span');
-    meta.className = 'catalog-meta';
-    const chip = document.createElement('span');
-    chip.className = 'ext-chip';
-    chip.textContent = String(item.ext || 'video').toUpperCase();
-    const size = document.createElement('span');
-    size.textContent = item.sizeBytes ? formatBytes(item.sizeBytes) : '';
-    const dur = document.createElement('span');
-    dur.hidden = true;
-    meta.append(chip, size, dur);
-    info.append(nameEl, meta);
-
-    const check = document.createElement('span');
-    check.className = 'catalog-check';
-    check.setAttribute('aria-hidden', 'true');
-    check.textContent = '✓';
-    btn.append(thumbEl, info, check);
-    btn.addEventListener('click', () => selectCatalog(idx));
-    frag.append(btn);
-
-    const key = thumbnailKey(item);
-    const ref = {
-      key,
-      url: resolveCatalogUrl(item.path),
-      item,
-      btn,
-      thumbEl,
-      img,
-      durEl: dur,
-      requested: false,
-    };
-    catalogRefs.push(ref);
-    const cached = thumbStore.peek(key);
-    if (cached) applyThumb(key, cached);
-  });
-  els.catalogList.append(frag);
-
-  if (typeof IntersectionObserver !== 'undefined') {
-    catalogObserver = new IntersectionObserver((entries, obs) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const idx = Number(entry.target.dataset.index);
-        const ref = catalogRefs[idx];
-        if (ref) requestThumb(ref);
-        obs.unobserve(entry.target);
-      }
-    }, { root: els.panels, rootMargin: '180px 0px' });
-    catalogRefs.forEach((ref) => {
-      if (!ref.requested) catalogObserver.observe(ref.btn);
-    });
-  } else {
-    catalogRefs.forEach(requestThumb);
-  }
-  updateCatalogActive();
-  applyCatalogFilter();
+  appendCatalogChunk();
 }
 
 function updateCatalogActive() {
-  els.catalogList.querySelectorAll('.catalog-item').forEach((b, i) => {
-    const on = i === activeCatalogIndex && (state.source.loaded || !!pendingLoad);
-    b.classList.toggle('active', on);
-    b.disabled = state.exporting;
-  });
+  for (const ref of catalogRefs) {
+    const on = ref.idx === activeCatalogIndex && (state.source.loaded || !!pendingLoad);
+    ref.btn.classList.toggle('active', on);
+    ref.btn.disabled = state.exporting;
+  }
 }
 
 function selectCatalog(idx) {
@@ -1195,6 +1227,7 @@ function selectCatalog(idx) {
   const item = catalogItems[idx];
   if (!item) return;
   activeCatalogIndex = idx;
+  pendingThumb = { key: thumbnailKey(item), idx };
   audioRouter.resume();
   loadSource(resolveCatalogUrl(item.path), displayNameFor(item), false, item.sizeBytes || 0);
   updateCatalogActive();
@@ -1209,11 +1242,14 @@ async function loadCatalog() {
     const data = await res.json();
     const list = Array.isArray(data && data.videos) ? data.videos : [];
     catalogItems = list.filter(isSafeCatalogItem);
+    catalogHaystacks = catalogItems.map((item) => `${displayNameFor(item)} ${item.file || ''}`.toLowerCase());
     els.catalogSearchWrap.hidden = catalogItems.length === 0;
-    renderCatalog();
+    applyCatalogFilter();
   } catch (err) {
     catalogItems = [];
-    renderCatalog();
+    catalogHaystacks = [];
+    catalogMatches = [];
+    renderCatalogMatches();
     els.catalogStatus.textContent = 'Unavailable';
     els.catalogEmpty.textContent = 'Catalog unavailable. Load a local file instead.';
     els.catalogEmpty.hidden = false;
@@ -1227,6 +1263,23 @@ function initCatalogSearch() {
     catalogQuery = els.catalogSearch.value || '';
     applyCatalogFilter();
   });
+}
+
+function maybeLoadMoreCatalog() {
+  if (catalogRenderedCount >= catalogMatches.length) return;
+  const p = els.panels;
+  if (p.scrollTop + p.clientHeight >= p.scrollHeight - CATALOG_LOAD_AHEAD) appendCatalogChunk();
+}
+
+function initCatalogScroll() {
+  els.panels.addEventListener('scroll', () => {
+    if (catalogScrollScheduled) return;
+    catalogScrollScheduled = true;
+    requestAnimationFrame(() => {
+      catalogScrollScheduled = false;
+      maybeLoadMoreCatalog();
+    });
+  }, { passive: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,6 +1356,7 @@ function loadLocalFile(file) {
     return;
   }
   activeCatalogIndex = -1;
+  pendingThumb = null;
   audioRouter.resume();
   let url;
   try { url = URL.createObjectURL(file); } catch (err) {
@@ -1581,12 +1635,11 @@ function setExportBusy(busy) {
   });
   els.sheet.classList.toggle('is-busy', busy);
   if (busy) {
-    thumbStore.pause();
     els.compareHandle.hidden = true;
   } else {
-    thumbStore.resume();
     updateCompareUI();
     updateCatalogActive();
+    maybeCaptureThumb();
   }
 }
 
@@ -1759,6 +1812,7 @@ function init() {
   initStyleTiles();
   initSourceControls();
   initCatalogSearch();
+  initCatalogScroll();
   initStageControls();
   initCompareControls();
   initExportControls();
@@ -1781,6 +1835,8 @@ function init() {
   });
   window.addEventListener('resize', layoutCanvas);
   window.addEventListener('orientationchange', () => setTimeout(layoutCanvas, 150));
+  window.addEventListener('pagehide', () => thumbStore.saveNow());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) thumbStore.saveNow(); });
   if (typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver(() => layoutCanvas());
     ro.observe(els.stage);

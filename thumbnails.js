@@ -1,28 +1,26 @@
-// thumbnails.js — lazy, on-device catalog thumbnails with a persistent cache.
-// Two small video workers extract one frame per clip, draw a 16:9 cover thumbnail,
-// and store a compact JPEG data URL in localStorage. Nothing leaves the device.
+// thumbnails.js — on-device catalog thumbnail cache and cover-frame capture.
+//
+// Thumbnails are drawn ONLY from the video the user clicked, using the already
+// loaded main <video> element. This module never creates video elements and
+// never fetches catalog video files on its own. Covers are stored as compact
+// JPEG data URLs in localStorage so later visits show them without any load.
 
 const CACHE_KEY = 'vidconvert.thumbs.v2';
-const CACHE_LIMIT = 96;
+const CACHE_LIMIT = 120;
 const THUMB_W = 256;
 const THUMB_H = 144;
-const JOB_TIMEOUT_MS = 14000;
+const CAPTURE_WAIT_MS = 2600;
+const MIN_CAPTURE_TIME = 0.08;
 
 export function thumbnailKey(item) {
   return `${item.path}|${item.sizeBytes || 0}`;
 }
 
 export class ThumbnailStore {
-  constructor({ poolEl = null, concurrency = 2, onChange = null } = {}) {
-    this.poolEl = poolEl;
-    this.concurrency = Math.max(1, Math.min(3, concurrency));
+  constructor({ onChange = null } = {}) {
     this.onChange = typeof onChange === 'function' ? onChange : () => {};
     this.cache = this.readCache();
-    this.queue = [];
-    this.pending = new Set();
-    this.workers = [];
-    this.active = 0;
-    this.paused = false;
+    this.inflight = new Map();
     this.saveTimer = 0;
     this.canvas = document.createElement('canvas');
     this.canvas.width = THUMB_W;
@@ -70,211 +68,104 @@ export class ThumbnailStore {
     return this.cache[key] || null;
   }
 
-  request(key, url) {
-    if (this.cache[key]) {
-      this.onChange(key, this.cache[key]);
-      return;
-    }
-    if (this.pending.has(key)) return;
-    this.pending.add(key);
-    this.queue.push({ key, url });
-    this.pump();
+  remember(key, thumb) {
+    if (!key || !thumb || !thumb.src) return;
+    this.cache[key] = thumb;
+    this.persist();
+    this.onChange(key, thumb);
   }
 
-  pause() {
-    this.paused = true;
-  }
-
-  resume() {
-    if (!this.paused) return;
-    this.paused = false;
-    this.pump();
-  }
-
-  pump() {
-    if (this.paused) return;
-    while (this.active < this.concurrency && this.queue.length) {
-      const job = this.queue.shift();
-      this.active++;
-      const worker = this.acquireWorker();
-      this.extract(worker.video, job.url)
-        .then((res) => {
-          this.releaseWorker(worker);
-          this.pending.delete(job.key);
-          this.active--;
-          if (res) {
-            this.cache[job.key] = res;
-            this.persist();
-          }
-          this.onChange(job.key, res || null);
-          this.pump();
-        })
-        .catch(() => {
-          this.releaseWorker(worker);
-          this.pending.delete(job.key);
-          this.active--;
-          this.onChange(job.key, null);
-          this.pump();
-        });
-    }
-  }
-
-  acquireWorker() {
-    let worker = this.workers.find((w) => !w.busy);
-    if (!worker) {
-      const video = document.createElement('video');
-      video.className = 'thumb-video';
-      video.muted = true;
-      video.defaultMuted = true;
-      video.playsInline = true;
-      video.setAttribute('playsinline', '');
-      video.setAttribute('webkit-playsinline', '');
-      video.preload = 'metadata';
-      video.crossOrigin = 'anonymous';
-      video.setAttribute('aria-hidden', 'true');
-      video.tabIndex = -1;
-      if (this.poolEl) this.poolEl.append(video);
-      else document.body.append(video);
-      worker = { video, busy: false };
-      this.workers.push(worker);
-    }
-    worker.busy = true;
-    return worker;
-  }
-
-  releaseWorker(worker) {
-    worker.busy = false;
-    const v = worker.video;
+  drawCover(video) {
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh || video.readyState < 2) return '';
+    const scale = Math.max(THUMB_W / vw, THUMB_H / vh);
+    const sw = Math.min(vw, THUMB_W / scale);
+    const sh = Math.min(vh, THUMB_H / scale);
+    const sx = (vw - sw) / 2;
+    const sy = vh > vw
+      ? Math.max(0, Math.min(vh - sh, (vh - sh) * 0.35))
+      : (vh - sh) / 2;
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, THUMB_W, THUMB_H);
     try {
-      v.pause();
-      v.removeAttribute('src');
-      v.load();
-    } catch (err) { /* ignore */ }
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, THUMB_W, THUMB_H);
+      const src = this.canvas.toDataURL('image/jpeg', 0.72);
+      return src && src.length >= 200 ? src : '';
+    } catch (err) {
+      return '';
+    }
   }
 
-  extract(video, url) {
-    return new Promise((resolve, reject) => {
+  /**
+   * Capture a cover from the main clicked video without seeking it.
+   * opts.isValid() lets the caller cancel if the user switches source or exports.
+   */
+  captureFromVideo(key, video, duration, opts = {}) {
+    if (!key || !video) return Promise.resolve(null);
+    const cached = this.peek(key);
+    if (cached) {
+      this.onChange(key, cached);
+      return Promise.resolve(cached);
+    }
+    if (this.inflight.has(key)) return this.inflight.get(key);
+    const isValid = typeof opts.isValid === 'function' ? opts.isValid : () => true;
+    const minTime = Number.isFinite(opts.minTime) ? opts.minTime : MIN_CAPTURE_TIME;
+    const maxWaitMs = Number.isFinite(opts.maxWaitMs) ? opts.maxWaitMs : CAPTURE_WAIT_MS;
+
+    const promise = new Promise((resolve) => {
       let settled = false;
       let timer = 0;
+      const started = performance.now();
 
-      const cleanup = () => {
-        if (timer) { clearTimeout(timer); timer = 0; }
-        video.removeEventListener('loadedmetadata', onMeta);
-        video.removeEventListener('loadeddata', onData);
-        video.removeEventListener('seeked', onSeeked);
-        video.removeEventListener('error', onError);
-      };
-
-      const finish = (err, res) => {
+      const done = (thumb) => {
         if (settled) return;
         settled = true;
-        cleanup();
-        if (err) reject(err);
-        else resolve(res);
+        clearTimeout(timer);
+        if (thumb) this.remember(key, thumb);
+        resolve(thumb || null);
       };
 
-      const onError = () => finish(new Error('thumbnail video error'));
-
-      const draw = (duration) => {
-        if (settled) return;
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        if (!vw || !vh || video.readyState < 2) {
-          finish(new Error('thumbnail frame unavailable'));
-          return;
-        }
-        const scale = Math.max(THUMB_W / vw, THUMB_H / vh);
-        const sw = Math.min(vw, THUMB_W / scale);
-        const sh = Math.min(vh, THUMB_H / scale);
-        const sx = (vw - sw) / 2;
-        const sy = vh > vw
-          ? Math.max(0, Math.min(vh - sh, (vh - sh) * 0.35))
-          : (vh - sh) / 2;
-        const ctx = this.ctx;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.fillStyle = '#000';
-        ctx.fillRect(0, 0, THUMB_W, THUMB_H);
-        try {
-          ctx.drawImage(video, sx, sy, sw, sh, 0, 0, THUMB_W, THUMB_H);
-        } catch (err) {
-          finish(err);
-          return;
-        }
-        let src;
-        try {
-          src = this.canvas.toDataURL('image/jpeg', 0.72);
-        } catch (err) {
-          finish(err);
-          return;
-        }
-        if (!src || src.length < 200) {
-          finish(new Error('empty thumbnail'));
-          return;
-        }
-        finish(null, {
-          src,
-          dur: Number.isFinite(duration) && duration > 0 ? duration : 0,
-        });
+      const readDuration = () => {
+        if (Number.isFinite(duration) && duration > 0) return duration;
+        return Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
       };
 
-      const drawSoon = (duration) => {
+      const tryDraw = () => {
         if (settled) return;
-        if (document.hidden) {
-          setTimeout(() => draw(duration), 160);
-          return;
-        }
-        requestAnimationFrame(() => requestAnimationFrame(() => draw(duration)));
+        if (video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+        const src = this.drawCover(video);
+        if (src) done({ src, dur: readDuration() });
       };
 
-      const onSeeked = () => {
+      const tick = () => {
         if (settled) return;
-        const duration = video.duration;
-        if (video.readyState >= 2) drawSoon(duration);
-        else {
-          video.addEventListener('loadeddata', () => drawSoon(duration), { once: true });
-        }
-      };
-
-      function onMeta() {
-        if (settled) return;
-        const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-        const target = duration > 0.2
-          ? Math.min(1.25, Math.max(0.04, duration * 0.12))
-          : 0.02;
-        if (video.readyState >= 2 && Math.abs((video.currentTime || 0) - target) < 0.02) {
-          onSeeked();
+        if (!isValid()) { done(null); return; }
+        const elapsed = performance.now() - started;
+        if (elapsed >= maxWaitMs) {
+          tryDraw();
+          if (!settled) done(null);
           return;
         }
-        video.addEventListener('seeked', onSeeked);
-        try {
-          video.currentTime = target;
-        } catch (err) {
-          finish(err);
-        }
-      }
+        const ready = video.readyState >= 2 && video.videoWidth > 0 && !video.seeking;
+        const t = video.currentTime || 0;
+        // Wait for a real moving frame when playing, or capture the paused frame.
+        const frameReady = ready && (t >= minTime || video.paused || video.ended || elapsed >= 900);
+        if (frameReady) tryDraw();
+        if (!settled) timer = setTimeout(tick, 90);
+      };
 
-      function onData() {
-        // Some browsers deliver a frame at t=0 without firing seeked for tiny clips.
-        if (!settled && video.readyState >= 2 && video.seeking === false) {
-          const t = video.currentTime || 0;
-          if (t > 0.001 || (Number.isFinite(video.duration) && video.duration <= 0.2)) {
-            drawSoon(video.duration);
-          }
-        }
-      }
-
-      timer = setTimeout(() => finish(new Error('thumbnail timeout')), JOB_TIMEOUT_MS);
-      video.addEventListener('loadedmetadata', onMeta);
-      video.addEventListener('loadeddata', onData);
-      video.addEventListener('error', onError);
-      try {
-        video.src = url;
-        video.load();
-      } catch (err) {
-        finish(err);
-      }
+      timer = setTimeout(tick, 30);
     });
+
+    this.inflight.set(key, promise);
+    const clear = () => { if (this.inflight.get(key) === promise) this.inflight.delete(key); };
+    promise.then(clear, clear);
+    return promise;
   }
 }
