@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07080c">
+  <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="VidConvert — turn videos into ultra-detailed Unicode, drawn art, comic, thermal, pixel art and neon renders entirely on your device.">
+  <title>VidConvert — On-Device Video Art Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%239b8cff'/%3E%3Cstop offset='1' stop-color='%233ee6d6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%2307080c'/%3E%3Crect x='6' y='6' width='52' height='52' rx='13' fill='none' stroke='url(%23g)' stroke-width='2.5'/%3E%3Cpath d='M25 19l19 13-19 13z' fill='url(%23g)'/%3E%3Ccircle cx='46' cy='45' r='4' fill='%23ff6aa8'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand" aria-label="VidConvert">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20"><path d="M6.5 4.2l11.5 7.8-11.5 7.8z" fill="currentColor"/><circle cx="18.6" cy="18.4" r="2.2" fill="#ff6aa8"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">VidConvert</span>
+          <span class="brand-sub">On-device video art studio</span>
+        </span>
+      </div>
+      <div class="top-actions">
+        <span class="status-pill" title="All rendering and export happens in this browser tab."><span class="pulse-dot" aria-hidden="true"></span><span class="status-text">100% local</span></span>
+        <button type="button" id="hud-toggle" class="top-btn" aria-pressed="true" title="Show or hide the quality HUD">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M4 12h4M12 12h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="currentColor"/><circle cx="8" cy="17" r="2" fill="currentColor"/><circle cx="10" cy="12" r="2" fill="currentColor"/></svg>
+          <span>HUD</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="banners" class="banners" aria-live="assertive" aria-atomic="false"></div>
+
+    <main class="stage" id="stage">
+      <div class="stage-aura" aria-hidden="true"></div>
+      <div class="canvas-wrap" id="canvas-wrap">
+        <canvas id="output-canvas" width="720" height="1280" aria-label="Styled video preview"></canvas>
+
+        <div class="placeholder" id="placeholder">
+          <div class="placeholder-inner">
+            <span class="ph-badge">12 rendering engines · zero uploads</span>
+            <div class="ph-icon" aria-hidden="true">
+              <svg viewBox="0 0 64 64" width="46" height="46"><rect x="5" y="11" width="54" height="42" rx="12" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M27 23.5l14 8.5-14 8.5z" fill="currentColor"/></svg>
+            </div>
+            <h1 id="ph-title">Make video art in your browser</h1>
+            <p id="ph-text">Pick a clip from the catalog or load one from your device.</p>
+            <button type="button" id="placeholder-upload" class="btn primary">Choose a video</button>
+            <p class="ph-hint">Nothing is uploaded. Every frame renders on this device.</p>
+          </div>
+        </div>
+
+        <button type="button" id="compare-handle" class="compare-handle" aria-label="Drag comparison divider" hidden>
+          <span class="grip" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+        </button>
+
+        <div class="stage-bar hidden" id="stage-bar">
+          <button type="button" id="play-btn" class="icon-btn play-btn" aria-label="Play" title="Play / Pause">
+            <svg class="icon-play" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+            <svg class="icon-pause hidden" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/></svg>
+          </button>
+          <span id="time-label" class="time-label">0:00 / 0:00</span>
+          <button type="button" id="mute-btn" class="icon-btn" aria-label="Unmute" title="Mute / Unmute">
+            <svg class="icon-muted" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 9l5 6m0-6l-5 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <svg class="icon-sound hidden" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 010 7M18.5 6a8.5 8.5 0 010 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+          <button type="button" id="compare-quick" class="chip-btn" aria-label="Toggle split comparison">Compare</button>
+        </div>
+
+        <div id="hud" class="hud" aria-label="Live quality HUD">
+          <button type="button" id="hud-head" class="hud-head" aria-expanded="true">
+            <span class="hud-dot" aria-hidden="true"></span>
+            <span id="hud-summary" class="hud-summary">No source loaded</span>
+            <span class="hud-chev" aria-hidden="true">▾</span>
+          </button>
+          <dl class="hud-body" id="hud-body">
+            <div class="hud-row"><dt>FPS</dt><dd id="hud-fps">—</dd></div>
+            <div class="hud-row"><dt>Backend</dt><dd id="hud-backend">—</dd></div>
+            <div class="hud-row"><dt>Processing</dt><dd id="hud-res">—</dd></div>
+            <div class="hud-row"><dt>Render</dt><dd id="hud-detail">—</dd></div>
+            <div class="hud-row"><dt>Glyphs</dt><dd id="hud-glyphs">—</dd></div>
+            <div class="hud-row"><dt>Export est.</dt><dd id="hud-estimate">—</dd></div>
+          </dl>
+        </div>
+
+        <div id="export-overlay" class="export-overlay" hidden>
+          <div class="eo-top">
+            <span id="eo-title" class="eo-title">Exporting…</span>
+            <span id="eo-percent" class="eo-percent">0%</span>
+          </div>
+          <div class="progress"><div class="progress-fill" id="eo-fill"></div></div>
+          <div class="eo-meta"><span id="eo-meta">Preparing…</span></div>
+          <button type="button" id="eo-cancel" class="btn danger small">Cancel export</button>
+        </div>
+      </div>
+    </main>
+
+    <section class="sheet" id="sheet" aria-label="Controls">
+      <div class="sheet-top">
+        <nav class="tabs" role="tablist" aria-label="Control sections">
+          <button type="button" class="tab active" id="tab-btn-source" role="tab" aria-selected="true" aria-controls="tab-source" data-tab="source">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 10l5-3v10l-5-3z" fill="currentColor"/></svg><span>Source</span>
+          </button>
+          <button type="button" class="tab" id="tab-btn-style" role="tab" aria-selected="false" aria-controls="tab-style" data-tab="style">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" fill="currentColor"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" fill="currentColor" opacity=".7"/></svg><span>Style</span>
+          </button>
+          <button type="button" class="tab" id="tab-btn-detail" role="tab" aria-selected="false" aria-controls="tab-detail" data-tab="detail">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M4 12h5M13 12h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2" fill="currentColor"/><circle cx="9" cy="17" r="2" fill="currentColor"/><circle cx="11" cy="12" r="2" fill="currentColor"/></svg><span>Detail</span>
+          </button>
+          <button type="button" class="tab" id="tab-btn-export" role="tab" aria-selected="false" aria-controls="tab-export" data-tab="export">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Export</span>
+          </button>
+        </nav>
+        <button type="button" id="sheet-toggle" class="icon-btn sheet-toggle" aria-label="Collapse controls" aria-expanded="true" title="Collapse / Expand controls">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+
+      <div class="panels" id="panels">
+
+        <!-- ============================= SOURCE ============================= -->
+        <div class="panel active" id="tab-source" role="tabpanel" aria-labelledby="tab-btn-source">
+          <div class="upload-well">
+            <input type="file" id="file-input" accept="video/*" class="visually-hidden-input" tabindex="-1">
+            <label class="upload-btn" for="file-input">
+              <span class="upload-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 16V5M8 9l4-4 4 4M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <span class="upload-copy"><strong>Load video from device</strong><small>Drop a file here or browse your library</small></span>
+              <span class="upload-cta">Browse</span>
+            </label>
+          </div>
+          <p class="hint">MP4 (H.264) is preferred. WebM, MOV, MKV and OGG work when this browser can decode them. Local files never leave your device.</p>
+
+          <div class="source-meta" id="source-meta" hidden>
+            <div class="meta-name" id="source-name">—</div>
+            <div class="meta-grid">
+              <span id="source-dims">—</span>
+              <span id="source-duration">—</span>
+              <span id="source-size">—</span>
+            </div>
+          </div>
+
+          <label class="switch-row"><input type="checkbox" id="loop-check" checked><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Loop preview playback</span></label>
+
+          <div class="field">
+            <label for="seek-range">Seek <output id="seek-time">0:00 / 0:00</output></label>
+            <input type="range" id="seek-range" min="0" max="1000" step="1" value="0" aria-label="Seek video">
+          </div>
+
+          <div class="section-head">
+            <div>
+              <h2>Video Catalog</h2>
+              <p class="section-sub">Pick a clip to apply your style</p>
+            </div>
+            <span id="catalog-status" class="count-pill">Loading…</span>
+          </div>
+          <div class="search-box" id="catalog-search-wrap">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <input type="search" id="catalog-search" placeholder="Search videos" autocomplete="off" spellcheck="false" aria-label="Search the video catalog">
+          </div>
+          <div class="catalog-list" id="catalog-list" role="list"></div>
+          <p class="catalog-empty" id="catalog-empty" hidden></p>
+        </div>
+
+        <!-- ============================= STYLE ============================= -->
+        <div class="panel" id="tab-style" role="tabpanel" aria-labelledby="tab-btn-style">
+          <div class="field">
+            <label for="style-select">Rendering Style</label>
+            <select id="style-select" class="visually-hidden-input" aria-hidden="true" tabindex="-1">
+              <optgroup label="Unicode &amp; ASCII">
+                <option value="unicode-braille" selected>Braille Sub-Pixel (2×4)</option>
+                <option value="unicode-quadrant">Quadrant Blocks (2×2, dual color)</option>
+                <option value="unicode-halfblock">Half-Blocks (1×2, true color)</option>
+                <option value="unicode-sextant">Sextant Blocks (2×3, legacy)</option>
+                <option value="unicode-edge">Edge-Directional Structure ASCII</option>
+                <option value="unicode-ramp">Luminance Ramp (classic ASCII)</option>
+              </optgroup>
+              <optgroup label="Smooth Drawn Art">
+                <option value="draw-outline">Outline Only (Ink / Pencil)</option>
+                <option value="draw-color">Full Color (Painterly Kuwahara)</option>
+              </optgroup>
+              <optgroup label="Additional Styles">
+                <option value="comic">Comic / CMYK Halftone</option>
+                <option value="thermal">Thermal / Scientific Heatmap</option>
+                <option value="pixel">Pixel Art / Retro Dither</option>
+                <option value="blueprint">Blueprint / Neon Vector Edge</option>
+              </optgroup>
+            </select>
+            <div id="style-grid">
+              <div class="style-group-label">Unicode &amp; ASCII</div>
+              <div class="style-grid">
+                <button type="button" class="style-tile active" data-style="unicode-braille" aria-pressed="true">
+                  <span class="tile-top"><span class="tile-tag">2×4</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Braille</span>
+                  <span class="tile-desc">Sub-pixel dot matrix</span>
+                </button>
+                <button type="button" class="style-tile" data-style="unicode-quadrant" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">2×2</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Quadrant</span>
+                  <span class="tile-desc">Dual-color block art</span>
+                </button>
+                <button type="button" class="style-tile" data-style="unicode-halfblock" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">1×2</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Half-Block</span>
+                  <span class="tile-desc">True-color terminal</span>
+                </button>
+                <button type="button" class="style-tile" data-style="unicode-sextant" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">2×3</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Sextant</span>
+                  <span class="tile-desc">Legacy computing blocks</span>
+                </button>
+                <button type="button" class="style-tile" data-style="unicode-edge" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">EDGE</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Structure ASCII</span>
+                  <span class="tile-desc">Contour-aware glyphs</span>
+                </button>
+                <button type="button" class="style-tile" data-style="unicode-ramp" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">RAMP</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Luminance Ramp</span>
+                  <span class="tile-desc">Classic ASCII shading</span>
+                </button>
+              </div>
+              <div class="style-group-label">Smooth Drawn Art</div>
+              <div class="style-grid">
+                <button type="button" class="style-tile" data-style="draw-outline" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">INK</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Outline Only</span>
+                  <span class="tile-desc">Scharr &amp; XDoG line art</span>
+                </button>
+                <button type="button" class="style-tile" data-style="draw-color" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">KUWA</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Full Color</span>
+                  <span class="tile-desc">Painterly Kuwahara</span>
+                </button>
+              </div>
+              <div class="style-group-label">Extra Styles</div>
+              <div class="style-grid">
+                <button type="button" class="style-tile" data-style="comic" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">CMYK</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Comic</span>
+                  <span class="tile-desc">Halftone print pop</span>
+                </button>
+                <button type="button" class="style-tile" data-style="thermal" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">HEAT</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Thermal</span>
+                  <span class="tile-desc">Scientific heatmaps</span>
+                </button>
+                <button type="button" class="style-tile" data-style="pixel" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">8-BIT</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Pixel Art</span>
+                  <span class="tile-desc">Retro dither palettes</span>
+                </button>
+                <button type="button" class="style-tile" data-style="blueprint" aria-pressed="false">
+                  <span class="tile-top"><span class="tile-tag">NEON</span><span class="tile-check" aria-hidden="true">✓</span></span>
+                  <span class="tile-name">Blueprint</span>
+                  <span class="tile-desc">Glowing vector edges</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="hint style-note" id="style-note" hidden></p>
+
+          <!-- Unicode / ASCII engine controls -->
+          <div class="style-group" id="panel-unicode" hidden>
+            <div class="field">
+              <label for="p-cellSize">Cell Size / Density <output data-out="cellSize">10 px</output></label>
+              <input type="range" id="p-cellSize" data-param="cellSize" data-format="px" min="4" max="48" step="1" value="10">
+            </div>
+
+            <div class="field" id="row-rampSet">
+              <label for="p-rampSet" id="lbl-rampSet">Ramp Set</label>
+              <select id="p-rampSet" data-param="rampSet">
+                <option value="standard" selected>Standard (10)</option>
+                <option value="extended">Extended (70)</option>
+                <option value="blocks">Dense Shading Blocks</option>
+                <option value="stipple">Dot / Stipple</option>
+                <option value="geometric">Geometric Mix</option>
+                <option value="custom">Custom Ramp</option>
+              </select>
+            </div>
+
+            <div class="field" id="row-customRamp">
+              <label for="p-customRamp">Custom Ramp (any Unicode string)</label>
+              <input type="text" id="p-customRamp" data-param="customRamp" value=" .:-=+*#%@" maxlength="256" spellcheck="false" autocomplete="off" autocapitalize="off">
+            </div>
+
+            <div class="field" id="row-dither">
+              <label for="p-dither">Dithering Method</label>
+              <select id="p-dither" data-param="dither">
+                <option value="none" selected>None (hard threshold)</option>
+                <option value="bayer">4×4 Bayer Ordered</option>
+                <option value="atkinson">Atkinson Error Diffusion</option>
+                <option value="floyd">Floyd–Steinberg Error Diffusion</option>
+              </select>
+            </div>
+
+            <div class="field" id="row-threshold">
+              <label for="p-threshold">Thresholding</label>
+              <select id="p-threshold" data-param="threshold">
+                <option value="global" selected>Global threshold (0.5)</option>
+                <option value="adaptive">Adaptive local mean</option>
+              </select>
+            </div>
+
+            <div class="field" id="row-edgeSens">
+              <label for="p-edgeSens">Edge Sensitivity <output data-out="edgeSensitivity">50%</output></label>
+              <input type="range" id="p-edgeSens" data-param="edgeSensitivity" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="50">
+            </div>
+
+            <div class="field">
+              <label for="p-colorMode">Color Mode</label>
+              <select id="p-colorMode" data-param="colorMode">
+                <option value="fullrgb" selected>Full RGB</option>
+                <option value="dualtone">Dual-Tone FG / BG</option>
+                <option value="crt">CRT Green (#39FF14)</option>
+                <option value="amber">Amber (#FFB000)</option>
+                <option value="wb">White on Black</option>
+                <option value="bw">Black on White</option>
+                <option value="tint">Original Background Tint</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="p-fontWeight">Glyph Weight</label>
+              <select id="p-fontWeight" data-param="bold" data-type="bool">
+                <option value="false" selected>Regular (400)</option>
+                <option value="true">Bold (700)</option>
+              </select>
+            </div>
+
+            <label class="switch-row"><input type="checkbox" id="p-clahe" data-param="clahe"><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Adaptive contrast (CLAHE local histogram)</span></label>
+            <label class="switch-row"><input type="checkbox" id="p-scanlines" data-param="scanlines"><span class="switch-track" aria-hidden="true"></span><span class="switch-label">CRT scanlines</span></label>
+
+            <div class="field">
+              <label for="p-glow">Glow / Bloom <output data-out="glow">0%</output></label>
+              <input type="range" id="p-glow" data-param="glow" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="0">
+            </div>
+          </div>
+
+          <!-- Smooth Drawn Art controls -->
+          <div class="style-group" id="panel-draw" hidden>
+            <div class="field">
+              <label for="p-edgeAlgo">Edge Algorithm</label>
+              <select id="p-edgeAlgo" data-param="edgeAlgo">
+                <option value="scharr" selected>Scharr 3×3 (crisp geometric lines)</option>
+                <option value="xdog">XDoG (organic ink &amp; pencil strokes)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p-lineThickness">Line Thickness <output data-out="lineThickness">2 px</output></label>
+              <input type="range" id="p-lineThickness" data-param="lineThickness" data-format="px" min="1" max="6" step="0.5" value="2">
+            </div>
+            <div class="field">
+              <label for="p-edgeSensDraw">Edge Sensitivity <output data-out="edgeSensitivity">50%</output></label>
+              <input type="range" id="p-edgeSensDraw" data-param="edgeSensitivity" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="50">
+            </div>
+            <div class="field draw-color-only">
+              <label for="p-kuwaharaRadius">Kuwahara Radius <output data-out="kuwaharaRadius">3 px</output></label>
+              <input type="range" id="p-kuwaharaRadius" data-param="kuwaharaRadius" data-format="px" min="1" max="5" step="1" value="3">
+            </div>
+            <div class="field draw-color-only">
+              <label for="p-colorLevels">Color Quantization <output data-out="colorLevels">8 levels</output></label>
+              <input type="range" id="p-colorLevels" data-param="colorLevels" data-format="levels" min="2" max="32" step="1" value="8">
+            </div>
+            <label class="switch-row draw-color-only"><input type="checkbox" id="p-softQuant" data-param="softQuant" checked><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Soft-step quantization (smooth gradients)</span></label>
+            <div class="field draw-color-only">
+              <label for="p-saturation">Saturation Boost <output data-out="saturation">25%</output></label>
+              <input type="range" id="p-saturation" data-param="saturation" data-scale="0.01" data-format="pct" min="0" max="150" step="5" value="25">
+            </div>
+            <div class="field">
+              <label for="p-crossHatch">Cross-Hatching Intensity <output data-out="crossHatch">25%</output></label>
+              <input type="range" id="p-crossHatch" data-param="crossHatch" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="25">
+            </div>
+            <div class="field">
+              <label for="p-paperGrain">Paper Grain <output data-out="paperGrain">35%</output></label>
+              <input type="range" id="p-paperGrain" data-param="paperGrain" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="35">
+            </div>
+          </div>
+
+          <!-- Comic controls -->
+          <div class="style-group" id="panel-comic" hidden>
+            <div class="field">
+              <label for="p-celLevels">Cel Shading Levels <output data-out="celLevels">4 levels</output></label>
+              <input type="range" id="p-celLevels" data-param="celLevels" data-format="levels" min="2" max="8" step="1" value="4">
+            </div>
+            <div class="field">
+              <label for="p-halftoneScale">Halftone Dot Scale <output data-out="halftoneScale">7 px</output></label>
+              <input type="range" id="p-halftoneScale" data-param="halftoneScale" data-format="px" min="2" max="16" step="1" value="7">
+            </div>
+            <div class="field">
+              <label for="p-halftoneStrength">Halftone Strength <output data-out="halftoneStrength">85%</output></label>
+              <input type="range" id="p-halftoneStrength" data-param="halftoneStrength" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="85">
+            </div>
+            <div class="field">
+              <label for="p-comicInk">Ink Contour Weight <output data-out="comicInk">50%</output></label>
+              <input type="range" id="p-comicInk" data-param="comicInk" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="50">
+            </div>
+            <div class="field">
+              <label for="p-comicSat">Saturation Boost <output data-out="comicSaturation">35%</output></label>
+              <input type="range" id="p-comicSat" data-param="comicSaturation" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="35">
+            </div>
+          </div>
+
+          <!-- Thermal controls -->
+          <div class="style-group" id="panel-thermal" hidden>
+            <div class="field">
+              <label for="p-thermalPalette">Heatmap Palette</label>
+              <select id="p-thermalPalette" data-param="thermalPalette">
+                <option value="inferno" selected>Inferno</option>
+                <option value="ironbow">Ironbow</option>
+                <option value="turbo">Turbo</option>
+                <option value="plasma">Plasma</option>
+                <option value="nvg">Night Vision (NVG)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p-contourDensity">Contour Density <output data-out="contourDensity">12</output></label>
+              <input type="range" id="p-contourDensity" data-param="contourDensity" data-format="num" min="4" max="24" step="1" value="12">
+            </div>
+            <label class="switch-row"><input type="checkbox" id="p-thermalContours" data-param="thermalContours" checked><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Hot-edge contour lines</span></label>
+          </div>
+
+          <!-- Pixel controls -->
+          <div class="style-group" id="panel-pixel" hidden>
+            <div class="field">
+              <label for="p-pixelSize">Pixel Block Size <output data-out="pixelSize">6 px</output></label>
+              <input type="range" id="p-pixelSize" data-param="pixelSize" data-format="px" min="2" max="24" step="1" value="6">
+            </div>
+            <div class="field">
+              <label for="p-bayerSize">Bayer Matrix</label>
+              <select id="p-bayerSize" data-param="bayerSize" data-type="number">
+                <option value="2">2×2</option>
+                <option value="4" selected>4×4</option>
+                <option value="8">8×8</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p-palette">Color Palette</label>
+              <select id="p-palette" data-param="palette">
+                <option value="gameboy">Game Boy 4-Color</option>
+                <option value="cga">CGA 16</option>
+                <option value="pico8" selected>PICO-8</option>
+                <option value="nes">NES 54</option>
+                <option value="cyberpunk">Cyberpunk Neon</option>
+                <option value="full">Full Color (RGB444)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p-pixelDither">Dither Strength <output data-out="pixelDither">75%</output></label>
+              <input type="range" id="p-pixelDither" data-param="pixelDither" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="75">
+            </div>
+          </div>
+
+          <!-- Blueprint controls -->
+          <div class="style-group" id="panel-blueprint" hidden>
+            <div class="field">
+              <label for="p-bpEdgeAlgo">Edge Algorithm</label>
+              <select id="p-bpEdgeAlgo" data-param="bpEdgeAlgo">
+                <option value="scharr" selected>Scharr 3×3 (vector lines)</option>
+                <option value="xdog">XDoG (organic ink glow)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p-bpSensitivity">Edge Sensitivity <output data-out="bpSensitivity">50%</output></label>
+              <input type="range" id="p-bpSensitivity" data-param="bpSensitivity" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="50">
+            </div>
+            <div class="field">
+              <label for="p-bpThickness">Line Weight <output data-out="bpThickness">1.5 px</output></label>
+              <input type="range" id="p-bpThickness" data-param="bpThickness" data-scale="0.01" data-format="px1" min="50" max="400" step="10" value="150">
+            </div>
+            <div class="field">
+              <label for="p-bpColor">Line Color Scheme</label>
+              <select id="p-bpColor" data-param="bpColor">
+                <option value="cyan" selected>Blueprint Cyan</option>
+                <option value="magenta">Neon Magenta</option>
+                <option value="green">Matrix Green</option>
+                <option value="amber">Amber Vector</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p-bpGridSize">Grid Size <output data-out="bpGridSize">48 px</output></label>
+              <input type="range" id="p-bpGridSize" data-param="bpGridSize" data-format="px" min="16" max="160" step="4" value="48">
+            </div>
+            <div class="field">
+              <label for="p-bpGridOpacity">Grid Opacity <output data-out="bpGridOpacity">50%</output></label>
+              <input type="range" id="p-bpGridOpacity" data-param="bpGridOpacity" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="50">
+            </div>
+            <div class="field">
+              <label for="p-bpBloom">Glow / Bloom <output data-out="bpBloom">60%</output></label>
+              <input type="range" id="p-bpBloom" data-param="bpBloom" data-scale="0.01" data-format="pct" min="0" max="100" step="1" value="60">
+            </div>
+          </div>
+        </div>
+
+        <!-- ============================= DETAIL ============================= -->
+        <div class="panel" id="tab-detail" role="tabpanel" aria-labelledby="tab-btn-detail">
+          <h2 class="panel-title">Detail &amp; Pipeline</h2>
+          <div class="style-group">
+            <div class="field">
+              <label for="s-resolution">Internal Resolution</label>
+              <select id="s-resolution" data-param="resolution" data-type="number">
+                <option value="0.25">0.25× (fast preview)</option>
+                <option value="0.5">0.5×</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1.0× (native)</option>
+                <option value="1.5">1.5× (supersampled)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="s-temporal">Temporal Stabilization <output data-out="temporal">25%</output></label>
+              <input type="range" id="s-temporal" data-param="temporal" data-scale="0.01" data-format="pct" min="0" max="85" step="1" value="25">
+              <p class="hint">Exponential moving average on small frame-to-frame luminance changes. Large motion stays untouched, so edges do not smear.</p>
+            </div>
+            <div class="field">
+              <label for="s-brightness">Brightness <output data-out="brightness">0%</output></label>
+              <input type="range" id="s-brightness" data-param="brightness" data-scale="0.01" data-format="signedpct" min="-50" max="50" step="1" value="0">
+            </div>
+            <div class="field">
+              <label for="s-gamma">Gamma <output data-out="gamma">1.00</output></label>
+              <input type="range" id="s-gamma" data-param="gamma" data-scale="0.01" data-format="num2" min="30" max="250" step="5" value="100">
+            </div>
+            <label class="switch-row"><input type="checkbox" id="s-invert" data-param="invert"><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Invert tones</span></label>
+            <div class="field">
+              <label for="s-targetFps">Export / Capture Frame Rate</label>
+              <select id="s-targetFps" data-param="targetFps" data-type="number">
+                <option value="24">24 fps</option>
+                <option value="30" selected>30 fps</option>
+                <option value="60">60 fps</option>
+              </select>
+            </div>
+          </div>
+
+          <h2 class="panel-title">Split-Screen Compare</h2>
+          <div class="style-group">
+            <div class="field">
+              <label for="s-compareMode">Compare View</label>
+              <select id="s-compareMode">
+                <option value="off" selected>Off (styled only)</option>
+                <option value="wipe">Split-Screen Wipe (drag divider)</option>
+                <option value="side">Side-by-Side (Original | Styled)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="s-compareSplit">Wipe Position <output id="v-compareSplit">50%</output></label>
+              <input type="range" id="s-compareSplit" min="3" max="97" step="1" value="50">
+              <p class="hint">You can also drag the round handle on the preview.</p>
+            </div>
+            <label class="switch-row"><input type="checkbox" id="s-compareExport"><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Include comparison in export</span></label>
+          </div>
+        </div>
+
+        <!-- ============================= EXPORT ============================= -->
+        <div class="panel" id="tab-export" role="tabpanel" aria-labelledby="tab-btn-export">
+          <h2 class="panel-title">Export Video</h2>
+          <div class="style-group">
+            <div class="field">
+              <label for="e-mode">Export Method</label>
+              <select id="e-mode">
+                <option value="live" selected>Live Stream Export (records playback in real time)</option>
+                <option value="offline">Offline Frame-Step Export (seeks every 1/fps frame)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="e-bitrate">Bitrate Quality</label>
+              <select id="e-bitrate">
+                <option value="4">Standard (4 Mbps)</option>
+                <option value="10" selected>High (10 Mbps)</option>
+                <option value="20">Ultra (20 Mbps)</option>
+                <option value="35">Lossless-ish (35 Mbps)</option>
+              </select>
+            </div>
+            <label class="switch-row"><input type="checkbox" id="e-audio" checked><span class="switch-track" aria-hidden="true"></span><span class="switch-label">Preserve original audio</span></label>
+          </div>
+
+          <div class="info-box" id="export-info">
+            <div class="info-row"><span class="muted">Codec</span><span id="e-codec" class="info-strong">Probing…</span></div>
+            <div class="info-row"><span class="muted">Output</span><span id="e-output">—</span></div>
+            <div class="info-row"><span class="muted">Est. size</span><span id="e-estimate">—</span></div>
+            <div class="info-row"><span class="muted">Frames</span><span id="e-frames">—</span></div>
+          </div>
+          <div class="codec-order" id="e-codec-order" aria-label="Codec probe fallback order"></div>
+
+          <div class="export-actions">
+            <button type="button" id="e-start" class="btn primary big">Start Export</button>
+            <button type="button" id="e-cancel" class="btn danger big" hidden>Cancel Export</button>
+          </div>
+
+          <div class="export-progress" id="e-progress-wrap" hidden>
+            <div class="progress-top">
+              <span id="e-progress-label">Preparing…</span>
+              <span id="e-percent">0%</span>
+            </div>
+            <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="e-progressbar">
+              <div class="progress-fill" id="e-fill"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="e-frame">—</span>
+              <span id="e-eta">ETA —</span>
+            </div>
+          </div>
+
+          <div class="export-result" id="e-result" hidden>
+            <p class="success-text" id="e-result-text">Export complete.</p>
+            <a id="e-download" class="btn primary big" download>Download video</a>
+          </div>
+
+          <p class="hint">Export runs entirely in your browser. Video chunks flush every second; nothing is uploaded. Keep the screen open — Wake Lock is requested when available.</p>
+        </div>
+
+      </div>
+    </section>
+  </div>
+
+  <!-- Hidden media elements. The video is kept 2×2px (not display:none) so iOS Safari keeps decoding frames. -->
+  <video id="source-video" class="source-video" playsinline webkit-playsinline muted preload="metadata" crossorigin="anonymous" aria-hidden="true" tabindex="-1"></video>
+  <audio id="export-audio" class="export-audio" preload="auto" crossorigin="anonymous" aria-hidden="true"></audio>
+  <div id="thumb-pool" class="thumb-pool" aria-hidden="true"></div>
+
+  <noscript>
+    <div class="noscript">VidConvert needs JavaScript to render and export videos.</div>
+  </noscript>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
